@@ -182,6 +182,9 @@ func removalSummary(mods []string) string {
 	if contains(mods, "ollama") {
 		notes = append(notes, "скачанные модели Ollama будут удалены")
 	}
+	if contains(mods, "mx_keyboard") {
+		notes = append(notes, "настройки и выученные слова MX Keyboard Switcher в ~/.config/mx-keyboard-switcher сохранятся")
+	}
 	if len(notes) > 0 {
 		b.WriteString("\nОбратите внимание:\n")
 		for _, n := range notes {
@@ -305,6 +308,14 @@ func uninstallModule(mod string, cfg *Config) error {
 			return err
 		}
 		return removeIfEmbeddedEqual("configs/45-allow-colord.pkla", polkitPklaPath)
+
+	case "rdp_clipboard":
+		return runBash(*cfg, `
+			pkill -f "$CLIP_BRIDGE" 2>/dev/null || true
+			rm -f "$CLIP_BRIDGE" "$CLIP_AUTOSTART"
+			apt_purge_recorded
+		`, "CLIP_BRIDGE="+clipboardBridgePath, "CLIP_AUTOSTART="+clipboardAutostartPath)
+
 	case "panel_launcher":
 		return uninstallLauncher(cfg)
 
@@ -343,7 +354,21 @@ func uninstallModule(mod string, cfg *Config) error {
 				sed -i -e 's/^XKBLAYOUT=.*/XKBLAYOUT="us"/' -e 's/^XKBVARIANT=.*/XKBVARIANT=""/' -e 's/^XKBOPTIONS=.*/XKBOPTIONS=""/' /etc/default/keyboard
 			fi
 			apt_purge_recorded
-		`)
+
+			# Сторож раскладки больше не нужен: останавливаем и удаляем.
+			pkill -f "$XKB_WATCH" 2>/dev/null || true
+			rm -f "$XKB_WATCH"
+		`, "XKB_WATCH="+xkbWatchPath)
+	case "mx_keyboard":
+		return runBash(*cfg, `
+			pkill -f "$MXKS" 2>/dev/null || true
+			rm -f "$MXKS" "$MXKS_AUTOSTART"
+			# Пользовательский автозапуск мог создать сам демон (трей).
+			rm -f /home/*/.config/autostart/mx-keyboard-switcher.desktop
+			rm -f /root/.config/autostart/mx-keyboard-switcher.desktop
+			apt_purge_recorded
+		`, "MXKS="+mxKeyboardPath, "MXKS_AUTOSTART="+mxKeyboardAutostartPath)
+
 	case "kitty_fonts":
 		err := forEachModuleUser(mod, *cfg, func(u Config) error {
 			if err := removeIfEmbeddedEqual("configs/kitty.conf", filepath.Join(u.TargetHome, ".config", "kitty", "kitty.conf")); err != nil {
@@ -477,15 +502,15 @@ EOF
 		`)
 
 	case "ai_cli":
+		if err := uninstallLegacyAider(*cfg); err != nil {
+			return err
+		}
 		err := forEachModuleUser(mod, *cfg, func(u Config) error {
 			return runBash(u, `
 				fix_user_dirs
-				if as_user sh -c 'command -v uv >/dev/null 2>&1'; then
-					as_user sh -c 'uv tool uninstall aider-chat' || true
-				fi
 				UV_MARK="$STATE_DIR/ai_cli.uv.$TARGET_USER"
 				if [ -f "$UV_MARK" ]; then
-					as_user sh -c 'rm -f "$HOME/.local/bin/uv" "$HOME/.local/bin/uvx"; rm -rf "$HOME/.local/share/uv"'
+					as_user rm -f "$TARGET_HOME/.local/bin/uv" "$TARGET_HOME/.local/bin/uvx"
 					rm -f "$UV_MARK"
 				fi
 			`)
@@ -493,12 +518,20 @@ EOF
 		if err != nil {
 			return err
 		}
-		if err := unregisterPanelItems(*cfg, allAIToolItems()); err != nil {
+		if err := unregisterPanelItems(*cfg, append(allAIToolItems(), legacyAiderPanelItem())); err != nil {
 			return err
 		}
 		return runBash(*cfg, `
 			if command -v npm >/dev/null 2>&1; then
-				npm uninstall -g @anthropic-ai/claude-code @openai/codex opencode-ai @google/gemini-cli || true
+				packages=()
+				if [ -f "$STATE_DIR/ai_cli.npm" ]; then
+					mapfile -t packages < "$STATE_DIR/ai_cli.npm"
+				elif [ -f "$STATE_DIR/ai_cli.installed" ]; then
+					packages=(@anthropic-ai/claude-code @openai/codex opencode-ai @google/gemini-cli)
+				fi
+				if [ "${#packages[@]}" -gt 0 ]; then
+					npm uninstall -g "${packages[@]}"
+				fi
 			fi
 			apt_purge_recorded
 			if ! is_installed nodejs; then
@@ -544,6 +577,30 @@ EOF
 
 // --- Пользователи, для которых ставились модули ---
 
+// До перехода на OpenCode 2 модуль не вёл отдельный учёт пакетов npm
+// и устанавливал aider-chat через uv каждому записанному пользователю.
+func legacyAIBundle() bool {
+	return fileExists(filepath.Join(stateDir, "ai_cli.installed")) && !fileExists(filepath.Join(stateDir, "ai_cli.npm"))
+}
+
+func uninstallLegacyAider(cfg Config) error {
+	if !legacyAIBundle() {
+		return nil
+	}
+	return forEachModuleUser("ai_cli", cfg, func(u Config) error {
+		return runBash(u, `
+			as_user sh -ec '
+				if command -v uv >/dev/null 2>&1; then
+					tools_dir=$(uv tool dir)
+					if [ -f "$tools_dir/aider-chat/uv-receipt.toml" ]; then
+						uv tool uninstall aider-chat
+					fi
+				fi
+			'
+		`)
+	})
+}
+
 // perUserModules меняют файлы в домашнем каталоге целевого пользователя. Для них
 // запоминаем, для кого выполнялась установка, чтобы удаление почистило именно там
 // (например, после create_user модули ставятся новому пользователю, а удаляет их другой).
@@ -578,8 +635,8 @@ func moduleUsers(mod string) []string {
 	return users
 }
 
-// forEachModuleUser выполняет пользовательскую часть удаления для всех, кому модуль
-// ставился (если учёта нет — для текущего целевого пользователя), и чистит метки.
+// forEachModuleUser обходит пользователей модуля. Учёт остаётся до успешного
+// удаления всего модуля (clearModuleState), в том числе при миграции и повторе.
 func forEachModuleUser(mod string, cfg Config, fn func(Config) error) error {
 	users := moduleUsers(mod)
 	if len(users) == 0 {
@@ -593,22 +650,8 @@ func forEachModuleUser(mod string, cfg Config, fn func(Config) error) error {
 				return fmt.Errorf("%s: %w", name, err)
 			}
 		}
-		removeUserMarkers(mod, name)
-	}
-	if !dryRun {
-		_ = os.Remove(filepath.Join(stateDir, mod+".users"))
 	}
 	return nil
-}
-
-func removeUserMarkers(mod, username string) {
-	if dryRun {
-		return
-	}
-	matches, _ := filepath.Glob(filepath.Join(stateDir, mod+".*."+username))
-	for _, m := range matches {
-		_ = os.Remove(m)
-	}
 }
 
 // markInstalled отмечает модуль как установленный программой — только такие модули

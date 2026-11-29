@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -278,6 +280,51 @@ func swapActive(path string) bool {
 func hasBin(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
+}
+
+// У разных выпусков вывод выглядит как «1.11.4», «v2.0.0» или «opencode v2.4.2».
+var opencodeVersionRe = regexp.MustCompile(`^(?:opencode\s+)?v?(\d+)\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.+-]+)?$`)
+
+// parseOpencodeMajor возвращает основную версию OpenCode из вывода `opencode --version`
+// (0, если номер не найден).
+func parseOpencodeMajor(out string) int {
+	m := opencodeVersionRe.FindStringSubmatch(strings.TrimSpace(out))
+	if m == nil {
+		return 0
+	}
+	major, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	return major
+}
+
+// Та же проверка для статуса, пресета и результата установки. Учитываем, что
+// у пользователя своя копия в ~/.local/bin может перекрывать системную.
+func checkOpenCode(cfg Config) error {
+	path := filepath.Join(cfg.TargetHome, ".local", "bin") + ":" + os.Getenv("PATH")
+	args := []string{"env", "HOME=" + cfg.TargetHome, "PATH=" + path, "opencode", "--version"}
+	if cfg.TargetUser != "" {
+		current, err := user.Current()
+		if err != nil {
+			return err
+		}
+		if current.Username != cfg.TargetUser {
+			args = append([]string{"runuser", "-u", cfg.TargetUser, "--"}, args...)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Dir = cfg.TargetHome
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("не удалось проверить opencode --version: %w", err)
+	}
+	if parseOpencodeMajor(string(out)) < minOpencodeMajor {
+		return fmt.Errorf("нужен OpenCode %d или новее, opencode --version вернул %q; проверьте PATH пользователя %s", minOpencodeMajor, strings.TrimSpace(string(out)), cfg.TargetUser)
+	}
+	return nil
 }
 
 func fileExists(path string) bool {

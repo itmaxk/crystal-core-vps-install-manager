@@ -120,6 +120,14 @@ func moduleDetails(id string) string {
 		if fileExists(desktopFilePath) {
 			return "меню «Система» + нижняя панель"
 		}
+	case "rdp_clipboard":
+		if fileExists(clipboardBridgePath) && fileExists(clipboardAutostartPath) {
+			return "UTF8_STRING + MIME"
+		}
+	case "mx_keyboard":
+		if fileExists(mxKeyboardPath) {
+			return "RU ↔ EN, X11"
+		}
 	case "ollama":
 		if serviceActive("ollama") {
 			return "127.0.0.1:11434"

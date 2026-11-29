@@ -1,6 +1,9 @@
 package main
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -576,7 +579,7 @@ func TestRemovePluginFromPanelXML(t *testing.T) {
 }
 
 func TestPanelScriptSyntax(t *testing.T) {
-	for _, f := range []string{"configs/vps-setup-panel.sh", "configs/vps-setup-launch.sh"} {
+	for _, f := range []string{"configs/vps-setup-panel.sh", "configs/vps-setup-launch.sh", "configs/xkb-layout-watch.sh"} {
 		if out, err := exec.Command("bash", "-n", f).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v\n%s", f, err, out)
 		}
@@ -642,6 +645,242 @@ func TestIsNewerVersion(t *testing.T) {
 		if got := isNewerVersion(c.latest, c.current); got != c.want {
 			t.Errorf("isNewerVersion(%q, %q) = %v, want %v", c.latest, c.current, got, c.want)
 		}
+	}
+}
+
+func TestParseOpencodeMajor(t *testing.T) {
+	cases := map[string]int{
+		"v2.4.2\n":      2,
+		"2.0.0\n":       2,
+		"v1.11.4\n":     1,
+		"opencode v3.1": 3,
+		"dev\n":         0,
+		"":              0,
+	}
+	for in, want := range cases {
+		if got := parseOpencodeMajor(in); got != want {
+			t.Errorf("parseOpencodeMajor(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+// Модуль ai_cli ставит только OpenCode 2+ и больше не ставит Aider.
+func TestOpenCodeV2InsteadOfV1(t *testing.T) {
+	src, err := os.ReadFile("modules.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	if !strings.Contains(s, "'@opencode/cli@>=2.0.0'") {
+		t.Error("ai_cli должен запрашивать @opencode/cli версии 2 и выше")
+	}
+	if !strings.Contains(s, "npm uninstall -g opencode-ai") {
+		t.Error("старый пакет opencode-ai (OpenCode 1) должен удаляться перед установкой")
+	}
+	if strings.Contains(s, "uv tool install") || strings.Contains(s, "aider-chat\n") {
+		t.Error("Aider больше не устанавливается модулем ai_cli")
+	}
+	for _, tool := range allAIToolItems() {
+		if strings.Contains(tool.Name, "aider") {
+			t.Errorf("значок Aider больше не регистрируется: %s", tool.Name)
+		}
+	}
+	if got := legacyAiderPanelItem().Name; got != panelItemPrefix+"aider.desktop" {
+		t.Errorf("legacyAiderPanelItem = %q, ожидался crystal-core-aider.desktop", got)
+	}
+}
+
+// Старая установка (до 1.3) не вела учёт npm-пакетов: по этой паре файлов видно,
+// что aider-chat ещё нужно убрать.
+func TestLegacyAIBundleDetection(t *testing.T) {
+	old := stateDir
+	stateDir = t.TempDir()
+	defer func() { stateDir = old }()
+
+	if legacyAIBundle() {
+		t.Error("без отметок модуль не должен считаться старым")
+	}
+	_ = os.WriteFile(filepath.Join(stateDir, "ai_cli.installed"), nil, 0644)
+	if !legacyAIBundle() {
+		t.Error("старая установка (есть .installed, нет .npm) должна определяться")
+	}
+	_ = os.WriteFile(filepath.Join(stateDir, "ai_cli.npm"), nil, 0644)
+	if legacyAIBundle() {
+		t.Error("после появления учёта npm установка не считается старой")
+	}
+}
+
+// checkOpenCode принимает только OpenCode 2+ и понятно сообщает о версии 1.
+func TestCheckOpenCode(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$FAKE_OPENCODE_VERSION\"\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cfg := Config{TargetHome: t.TempDir()}
+
+	t.Setenv("FAKE_OPENCODE_VERSION", "v2.4.2")
+	if err := checkOpenCode(cfg); err != nil {
+		t.Errorf("OpenCode 2 должен приниматься: %v", err)
+	}
+
+	t.Setenv("FAKE_OPENCODE_VERSION", "v1.11.4")
+	if err := checkOpenCode(cfg); err == nil || !strings.Contains(err.Error(), "OpenCode 2") {
+		t.Errorf("OpenCode 1 должен отклоняться: %v", err)
+	}
+
+	t.Setenv("FAKE_OPENCODE_VERSION", "dev")
+	if err := checkOpenCode(cfg); err == nil {
+		t.Error("неизвестная версия должна отклоняться")
+	}
+
+	t.Setenv("FAKE_OPENCODE_VERSION", "opencode v2.4.2")
+	localBin := filepath.Join(cfg.TargetHome, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(localBin, "opencode"), []byte("#!/bin/sh\necho 1.11.4\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOpenCode(cfg); err == nil || !strings.Contains(err.Error(), "1.11.4") {
+		t.Errorf("старая версия из ~/.local/bin перекрывает системную: %v", err)
+	}
+}
+
+// Мост буфера обмена — Python-скрипт; проверяем, что он компилируется.
+func TestClipboardBridgeSyntax(t *testing.T) {
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 недоступен")
+	}
+	check := `compile(open("configs/clipboard-bridge.py", encoding="utf-8").read(), "clipboard-bridge.py", "exec")`
+	if out, err := exec.Command(py, "-c", check).CombinedOutput(); err != nil {
+		t.Errorf("clipboard-bridge.py: %v\n%s", err, out)
+	}
+}
+
+// Модуль rdp_clipboard должен ставить и запускать мост буфера обмена.
+func TestRDPClipboardModule(t *testing.T) {
+	src, err := os.ReadFile("modules.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	for _, want := range []string{
+		`ID:          "rdp_clipboard"`,
+		"configs/clipboard-bridge.py",
+		"configs/vps-setup-clipboard-bridge.desktop",
+		`start_in_sessions "$CLIP_BRIDGE"`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("в модуле rdp_clipboard нет %q", want)
+		}
+	}
+	if _, err := configFS.ReadFile("configs/vps-setup-clipboard-bridge.desktop"); err != nil {
+		t.Error(err)
+	}
+	if !contains(rdpPresetModules, "rdp_clipboard") {
+		t.Error("rdp_clipboard должен входить в быстрый старт RDP")
+	}
+}
+
+// MX Keyboard Switcher: имена linux-ассетов, digest и распаковка.
+func TestMXKeyboardAssetName(t *testing.T) {
+	cases := map[string]string{
+		"amd64": "mx-keyboard-switcher-x86_64-unknown-linux-gnu.tar.gz",
+		"arm64": "mx-keyboard-switcher-aarch64-unknown-linux-gnu.tar.gz",
+	}
+	for arch, want := range cases {
+		got, ok := mxKeyboardAssetName(arch)
+		if !ok || got != want {
+			t.Errorf("mxKeyboardAssetName(%q) = %q, %v; want %q", arch, got, ok, want)
+		}
+	}
+	if got, ok := mxKeyboardAssetName("riscv64"); ok || got != "" {
+		t.Errorf("для riscv64 не должно быть ассета, получено %q, %v", got, ok)
+	}
+}
+
+func TestParseSHA256Digest(t *testing.T) {
+	if got := parseSHA256Digest("sha256:ABCdef"); got != "abcdef" {
+		t.Errorf("parseSHA256Digest = %q", got)
+	}
+	for _, in := range []string{"", "md5:abc", "abc"} {
+		if got := parseSHA256Digest(in); got != "" {
+			t.Errorf("parseSHA256Digest(%q) = %q, ожидалась пустая строка", in, got)
+		}
+	}
+}
+
+func TestExtractMXKeyboard(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "mx.tar.gz")
+	payload := []byte("#!/bin/sh\necho mx\n")
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     "mx-keyboard-switcher",
+		Mode:     0755,
+		Size:     int64(len(payload)),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archive, buf.Bytes(), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	dest := filepath.Join(dir, "bin", "mx-keyboard-switcher")
+	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractMXKeyboard(archive, dest); err != nil {
+		t.Fatalf("extractMXKeyboard: %v", err)
+	}
+	got, err := os.ReadFile(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Errorf("распакован не тот файл: %q", got)
+	}
+	fi, err := os.Stat(dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0755 {
+		t.Errorf("права бинарника = %v, ожидались 0755", fi.Mode().Perm())
+	}
+}
+
+func TestMXKeyboardModule(t *testing.T) {
+	src, err := os.ReadFile("modules.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(src)
+	for _, want := range []string{`ID:          "mx_keyboard"`, "moduleMXKeyboard"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("в модуле mx_keyboard нет %q", want)
+		}
+	}
+	if _, err := configFS.ReadFile("configs/mx-keyboard-switcher.desktop"); err != nil {
+		t.Error(err)
+	}
+	if !contains(rdpPresetModules, "mx_keyboard") {
+		t.Error("mx_keyboard должен входить в быстрый старт RDP")
 	}
 }
 

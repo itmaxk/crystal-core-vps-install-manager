@@ -21,6 +21,7 @@ type githubAsset struct {
 	Name               string `json:"name"`
 	URL                string `json:"url"`
 	BrowserDownloadURL string `json:"browser_download_url"`
+	Digest             string `json:"digest"`
 }
 
 type githubRelease struct {
@@ -70,8 +71,13 @@ func assetDownloadURL(a githubAsset) (string, string) {
 
 // fetchLatestRelease получает описание последнего релиза из GitHub.
 func fetchLatestRelease(timeout time.Duration) (githubRelease, error) {
+	return fetchGitHubLatestRelease(githubRepo, timeout)
+}
+
+// fetchGitHubLatestRelease получает последний релиз произвольного репозитория.
+func fetchGitHubLatestRelease(repo string, timeout time.Duration) (githubRelease, error) {
 	var rel githubRelease
-	resp, err := githubGet(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", githubRepo), "application/vnd.github+json", timeout)
+	resp, err := githubGet(fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", repo), "application/vnd.github+json", timeout)
 	if err != nil {
 		return rel, fmt.Errorf("не удалось получить данные о релизе: %w", err)
 	}

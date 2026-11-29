@@ -19,10 +19,20 @@ var (
 )
 
 // Модули быстрого старта: на «голом» сервере первым делом нужен рабочий стол и вход по RDP.
-var rdpPresetModules = []string{"create_user", "swap", "xfce", "xrdp", "panel_launcher", "browser", "ru_layout"}
+var rdpPresetModules = []string{"create_user", "swap", "xfce", "xrdp", "rdp_clipboard", "panel_launcher", "browser", "ru_layout", "mx_keyboard"}
 
 // Модули, которым не нужен apt.
 var noAptModules = map[string]bool{"bbr": true, "swap": true, "ssh_hardening": true, "create_user": true, "panel_launcher": true}
+
+// xkbWatchPath — сторож раскладки: xrdp применяет раскладку клиента при каждом
+// переподключении, и без него us,ru и Alt+Shift пропадают из живой сессии.
+const xkbWatchPath = "/usr/local/bin/vps-setup-xkb-layout"
+
+// Мост текстового буфера обмена для xrdp-chansrv (понимает только UTF8_STRING).
+const (
+	clipboardBridgePath    = "/usr/local/bin/vps-setup-clipboard-bridge"
+	clipboardAutostartPath = "/etc/xdg/autostart/vps-setup-clipboard-bridge.desktop"
+)
 
 type ModuleDef struct {
 	ID          string
@@ -78,6 +88,16 @@ func getModuleDefs() []ModuleDef {
 			IsReady:     func(Config) bool { return serviceActive("xrdp") },
 		},
 		{
+			ID:          "rdp_clipboard",
+			Title:       "Буфер обмена RDP",
+			Description: "мост UTF8/MIME для xrdp-chansrv: вставка текста в Electron, GTK4 и Chromium",
+			DefaultOn:   true,
+			Removable:   true,
+			IsReady: func(Config) bool {
+				return fileExists(clipboardBridgePath) && fileExists(clipboardAutostartPath)
+			},
+		},
+		{
 			ID:          "panel_launcher",
 			Title:       "Значок этой программы на панели XFCE",
 			Description: "запуск vps-setup с нижней панели и из меню «Приложения → Система»",
@@ -96,10 +116,25 @@ func getModuleDefs() []ModuleDef {
 		{
 			ID:          "ru_layout",
 			Title:       "Русская раскладка",
-			Description: "локаль ru_RU.UTF-8 и переключение US/RU по Alt+Shift в системе и XFCE",
+			Description: "локаль ru_RU.UTF-8, переключение US/RU по Alt+Shift; раскладка не сбрасывается при переподключении RDP",
 			DefaultOn:   true,
 			Removable:   true,
-			IsReady:     func(Config) bool { return fileContains("/etc/default/keyboard", `"us,ru"`) },
+			IsReady: func(cfg Config) bool {
+				autostart := filepath.Join(cfg.TargetHome, ".config", "autostart", "setxkbmap.desktop")
+				return fileContains("/etc/default/keyboard", `"us,ru"`) &&
+					fileExists(xkbWatchPath) &&
+					fileContains(autostart, xkbWatchPath)
+			},
+		},
+		{
+			ID:          "mx_keyboard",
+			Title:       "Автопереключатель раскладки",
+			Description: "MX Keyboard Switcher: исправляет «ghbdtn» → «привет» и переключает US/RU (X11, нужны раскладки us,ru)",
+			DefaultOn:   true,
+			Removable:   true,
+			IsReady: func(Config) bool {
+				return fileExists(mxKeyboardPath) && fileExists(mxKeyboardAutostartPath)
+			},
 		},
 		{
 			ID:          "kitty_fonts",
@@ -168,12 +203,14 @@ func getModuleDefs() []ModuleDef {
 		{
 			ID:          "ai_cli",
 			Title:       "AI CLI-инструменты",
-			Description: "Claude Code, Codex, OpenCode, Gemini, Aider (значки на панели) + Node.js 22, uv, gh",
+			Description: "Claude Code, Codex, OpenCode 2+, Gemini CLI (значки на панели) + Node.js 22, uv, gh",
 			DefaultOn:   true,
 			Removable:   true,
+			// OpenCode 1 не считается установленным: модуль ставит только версию 2 и выше.
 			IsReady: func(cfg Config) bool {
-				aiderBin := filepath.Join(cfg.TargetHome, ".local", "bin", "aider")
-				return hasBin("claude") && hasBin("codex") && hasBin("opencode") && hasBin("gh") && (hasBin("aider") || fileExists(aiderBin))
+				return hasBin("claude") && hasBin("codex") && hasBin("gemini") && hasBin("gh") &&
+					(hasBin("uv") || fileExists(filepath.Join(cfg.TargetHome, ".local", "bin", "uv"))) &&
+					!legacyAIBundle() && checkOpenCode(cfg) == nil
 			},
 		},
 		{
@@ -347,6 +384,9 @@ func executeModule(mod string, cfg *Config) error {
 	case "xrdp":
 		return moduleXRDP(cfg)
 
+	case "rdp_clipboard":
+		return moduleRDPClipboard(cfg)
+
 	case "panel_launcher":
 		return moduleLauncher(cfg)
 
@@ -380,9 +420,12 @@ EOF
 		`)
 
 	case "ru_layout":
-		return runBash(*cfg, `
+		if err := writeEmbeddedFile("configs/xkb-layout-watch.sh", xkbWatchPath, 0755); err != nil {
+			return err
+		}
+		return runBash(*cfg, startSessionCommandFn+`
 			fix_user_dirs
-			apt_install locales keyboard-configuration
+			apt_install locales keyboard-configuration x11-xkb-utils
 			locale-gen en_US.UTF-8 ru_RU.UTF-8
 
 			if [ ! -f "$STATE_DIR/ru_layout.keyboard.orig" ] && [ -f /etc/default/keyboard ] && ! grep -q '"us,ru"' /etc/default/keyboard; then
@@ -397,16 +440,24 @@ BACKSPACE="guess"
 EOF
 
 			as_user mkdir -p "$TARGET_HOME/.config/autostart"
-			as_user tee "$TARGET_HOME/.config/autostart/setxkbmap.desktop" >/dev/null <<'EOF'
+			as_user tee "$TARGET_HOME/.config/autostart/setxkbmap.desktop" >/dev/null <<EOF
 [Desktop Entry]
 Type=Application
 Name=Keyboard Layout US/RU
-Exec=setxkbmap -layout us,ru -option grp:alt_shift_toggle
+Exec=$XKB_WATCH
 Hidden=false
 NoDisplay=false
 X-GNOME-Autostart-enabled=true
 EOF
-		`)
+
+			# xrdp при каждом переподключении применяет раскладку клиента, поэтому
+			# возвращаем нашу сразу в открытых (в том числе отключённых) сессиях и
+			# оставляем сторож работать до конца сессии.
+			start_in_sessions "$XKB_WATCH" --once
+		`, "XKB_WATCH="+xkbWatchPath)
+
+	case "mx_keyboard":
+		return moduleMXKeyboard(cfg)
 
 	case "kitty_fonts":
 		kittyConf := filepath.Join(cfg.TargetHome, ".config", "kitty", "kitty.conf")
@@ -523,6 +574,9 @@ EOF
 		`)
 
 	case "ai_cli":
+		if err := uninstallLegacyAider(*cfg); err != nil {
+			return err
+		}
 		err := runBash(*cfg, `
 			apt_install curl ca-certificates gnupg ripgrep fd-find jq
 
@@ -541,25 +595,45 @@ EOF
 				apt_install nodejs
 			fi
 
-			npm install -g \
-				@anthropic-ai/claude-code \
-				@openai/codex \
-				opencode-ai \
-				@google/gemini-cli
+			# OpenCode — только версия 2 и выше (@opencode/cli). Старый пакет opencode-ai
+			# (OpenCode 1) удаляем: он ставит бинарник с тем же именем и перекрыл бы новый.
+			npm_root=$(npm root -g)
+			if [ -d "$npm_root/opencode-ai" ]; then
+				npm uninstall -g opencode-ai
+			fi
+			other_tools=(@anthropic-ai/claude-code @openai/codex @google/gemini-cli)
+			record="$STATE_DIR/ai_cli.npm"
+			if [ ! -f "$record" ] && [ -f "$STATE_DIR/ai_cli.installed" ]; then
+				# Эти три пакета обслуживал и прежний установщик.
+				printf '%s\n' "${other_tools[@]}" > "$record"
+			fi
+			touch "$record"
+			for pkg in "${other_tools[@]}" @opencode/cli; do
+				if [ ! -d "$npm_root/$pkg" ] && ! grep -Fxq -- "$pkg" "$record"; then
+					echo "$pkg" >> "$record"
+				fi
+			done
+			npm install -g "${other_tools[@]}" '@opencode/cli@>=2.0.0'
 
 			fix_user_dirs
 			if ! as_user sh -c 'command -v uv >/dev/null 2>&1'; then
 				touch "$STATE_DIR/ai_cli.uv.$TARGET_USER"
+				as_user bash -o pipefail -c 'curl -LsSf https://astral.sh/uv/install.sh | sh'
 			fi
-			as_user sh -c '
-				if ! command -v uv >/dev/null 2>&1; then
-					curl -LsSf https://astral.sh/uv/install.sh | sh
-				fi
-				uv tool install --python 3.12 --upgrade aider-chat
-			'
 		`)
 		if err != nil {
 			return err
+		}
+		if !dryRun {
+			if err := checkOpenCode(*cfg); err != nil {
+				return err
+			}
+		}
+		// Значок Aider остался от версий до 1.3 — убираем его с панели и из меню.
+		if fileExists(filepath.Join(panelRegistryDir, panelItemPrefix+"aider.desktop")) {
+			if err := unregisterPanelItems(*cfg, []panelItem{legacyAiderPanelItem()}); err != nil {
+				return err
+			}
 		}
 		return registerPanelItems(*cfg, installedAIToolItems(*cfg))
 
@@ -698,6 +772,22 @@ const (
 	polkitPklaPath  = "/etc/polkit-1/localauthority/50-local.d/45-allow-colord.pkla"
 )
 
+// moduleRDPClipboard ставит мост текстового буфера обмена для xrdp-chansrv:
+// он понимает только UTF8_STRING/STRING, а Electron, GTK4 и Chromium просят
+// text/plain;charset=utf-8. Мост не трогает файлы и изображения.
+func moduleRDPClipboard(cfg *Config) error {
+	if err := writeEmbeddedFile("configs/clipboard-bridge.py", clipboardBridgePath, 0755); err != nil {
+		return err
+	}
+	if err := writeEmbeddedFile("configs/vps-setup-clipboard-bridge.desktop", clipboardAutostartPath, 0644); err != nil {
+		return err
+	}
+	return runBash(*cfg, startSessionCommandFn+`
+		apt_install python3-gi gir1.2-gtk-3.0
+		start_in_sessions "$CLIP_BRIDGE"
+	`, "CLIP_BRIDGE="+clipboardBridgePath)
+}
+
 func moduleXRDP(cfg *Config) error {
 	xrdpPort := "tcp://127.0.0.1:3389"
 	if contains(cfg.Modules, "tailscale") {
@@ -749,6 +839,37 @@ func moduleXRDP(cfg *Config) error {
 	}
 	return nil
 }
+
+// startSessionCommandFn запускает команду в каждой открытой XFCE-сессии (в том числе
+// отключённой RDP) от имени владельца. Сначала — один раз с аргументом $2 (если он
+// задан), затем — фоновым процессом до конца сессии. Повторный запуск не плодит
+// копии: проверяем, что процесс уже работает на этом DISPLAY.
+const startSessionCommandFn = `
+start_in_sessions() {
+	local cmd=$1 once=${2:-} pid owner envs display running wpid
+	for pid in $(pgrep -x xfce4-panel || true); do
+		owner=$(stat -c %U "/proc/$pid" 2>/dev/null) || continue
+		envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -E '^(DISPLAY|XAUTHORITY|HOME|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|XDG_SESSION_TYPE|WAYLAND_DISPLAY|XDG_CURRENT_DESKTOP)=' || true)
+		display=$(printf '%s\n' "$envs" | sed -n 's/^DISPLAY=//p')
+		[ -n "$display" ] || continue
+		if [ -n "$once" ]; then
+			# shellcheck disable=SC2086
+			timeout 30 runuser -u "$owner" -- env $envs "$cmd" "$once" || true
+		fi
+		running=0
+		for wpid in $(pgrep -u "$owner" -f "$cmd" || true); do
+			if tr '\0' '\n' < "/proc/$wpid/environ" 2>/dev/null | grep -Fqx -- "DISPLAY=$display"; then
+				running=1
+				break
+			fi
+		done
+		if [ "$running" = 0 ]; then
+			# shellcheck disable=SC2086
+			runuser -u "$owner" -- env $envs setsid "$cmd" >/dev/null 2>&1 &
+		fi
+	done
+}
+`
 
 // sshHelpersFn — общие функции для установки и удаления ssh_hardening.
 //   - open_ssh_port открывает порт в UFW (если включён) и в iptables, если там есть

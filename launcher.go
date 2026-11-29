@@ -237,9 +237,14 @@ type aiTool struct {
 var aiTools = []aiTool{
 	{"claude", "claude", "Claude Code", "ИИ-ассистент для разработки в терминале", "Cl", "#D97757"},
 	{"codex", "codex", "Codex CLI", "ИИ-агент для кода в терминале", "Cx", "#1F2937"},
-	{"opencode", "opencode", "OpenCode", "Открытый ИИ-агент для кода в терминале", "OC", "#4B5563"},
+	{"opencode", "opencode", "OpenCode", "Открытый ИИ-агент для кода в терминале (версия 2)", "OC", "#4B5563"},
 	{"gemini", "gemini", "Gemini CLI", "ИИ-ассистент в терминале", "Ge", "#3B6FE0"},
-	{"aider", "aider", "Aider", "Парное программирование с ИИ в git-репозитории", "Ai", "#0E9F8E"},
+}
+
+// legacyAiderPanelItem — значок Aider, который ставили версии до 1.3. Aider больше не
+// входит в ai_cli, поэтому старый значок убирается с панели и из меню.
+func legacyAiderPanelItem() panelItem {
+	return panelItem{Name: panelItemPrefix + "aider.desktop"}
 }
 
 func (t aiTool) panelItem() panelItem {
@@ -264,7 +269,7 @@ Categories=Development;
 }
 
 // toolWrapper — скрипт запуска консольной программы из меню/панели: login-shell
-// (подхватывает ~/.local/bin, куда ставятся uv и aider), понятное сообщение, если
+// (подхватывает ~/.local/bin, куда uv ставит свои утилиты), понятное сообщение, если
 // программы нет, и пауза перед закрытием окна, если она завершилась с ошибкой.
 func toolWrapper(title, bin string) string {
 	return fmt.Sprintf(`#!/bin/bash -l
@@ -319,6 +324,14 @@ func repairKnownIssues(cfg Config) {
 		currentModule = "ai_cli"
 		if registerPanelItems(cfg, stale) == nil {
 			repaired = true
+		}
+	}
+	// Aider больше не входит в ai_cli (версия 1.3): убираем значок, оставшийся от старых версий.
+	if fileExists(filepath.Join(panelRegistryDir, panelItemPrefix+"aider.desktop")) {
+		currentModule = "ai_cli"
+		if unregisterPanelItems(cfg, []panelItem{legacyAiderPanelItem()}) == nil {
+			appendLog("Удалён значок Aider: программа больше не входит в ai_cli\n")
+			fmt.Println(dimStyle.Render("Значок Aider убран с панели XFCE: программа больше не устанавливается."))
 		}
 	}
 	if repaired {

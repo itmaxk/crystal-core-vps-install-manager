@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=CRYSTAL-CORE RDP clipboard bridge
+Comment=Text clipboard between xrdp and MIME-only applications
+Exec=/usr/local/bin/vps-setup-clipboard-bridge
+Terminal=false
+Hidden=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

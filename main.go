@@ -55,6 +55,7 @@ const (
 	hardeningConf       = "/etc/ssh/sshd_config.d/01-vps-setup-hardening.conf"
 	legacyHardeningConf = "/etc/ssh/sshd_config.d/99-hardening.conf"
 	minPasswordLen      = 8
+	minOpencodeMajor    = 2
 )
 
 type Config struct {
@@ -420,6 +421,8 @@ func afterModule(mod string, cfg Config) {
 		}
 	case "ssh_hardening":
 		fmt.Println(warnStyle.Render(fmt.Sprintf("  ⚠ Не закрывайте текущую SSH-сессию! Проверьте в новом окне: ssh -p %s %s@<IP_СЕРВЕРА>", cfg.SSHPort, cfg.TargetUser)))
+	case "ru_layout":
+		fmt.Println(dimStyle.Render("  Раскладка US/RU восстановится сама после переподключения RDP (сторож работает в сессии)."))
 	}
 }
 

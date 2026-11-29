@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MX Keyboard Switcher
+Comment=Automatic RU/EN keyboard layout correction
+Exec=/usr/local/bin/mx-keyboard-switcher
+Terminal=false
+Hidden=false
+X-GNOME-Autostart-enabled=true
