@@ -208,7 +208,8 @@ func installForm(cfg *Config, preset string) (bool, error) {
 		huh.NewGroup(
 			huh.NewInput().
 				Title("Порт для SSH").
-				Description("Оставьте текущий, если не уверены. Новый порт должен быть открыт во внешнем файрволе\nпровайдера (Security List в Oracle Cloud, Security Group в AWS и т.п.), иначе доступ пропадёт.").
+				Description("Харденинг отключит вход под root и по паролю на всех компьютерах — только по SSH-ключу.\n"+
+					"Оставьте текущий порт, если не уверены. Новый порт должен быть открыт во внешнем файрволе\nпровайдера (Security List в Oracle Cloud, Security Group в AWS и т.п.), иначе доступ пропадёт.").
 				Value(&cfg.SSHPort).
 				Validate(validatePort),
 		).WithHideFunc(func() bool {

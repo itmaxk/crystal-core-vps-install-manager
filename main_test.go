@@ -81,7 +81,7 @@ func TestWriteEmbeddedFile(t *testing.T) {
 func TestWriteEmbeddedTemplate(t *testing.T) {
 	dryRun = false
 	dest := filepath.Join(t.TempDir(), "fail2ban", "jail.local")
-	cfg := Config{SSHPort: "2299"}
+	cfg := jailConfig{SSHPort: "2299", IgnoreIP: jailIgnoreIP([]string{"203.0.113.7"})}
 
 	if err := writeEmbeddedTemplate("configs/jail.local.tmpl", dest, cfg, 0644); err != nil {
 		t.Fatalf("writeEmbeddedTemplate failed: %v", err)
@@ -93,6 +93,67 @@ func TestWriteEmbeddedTemplate(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "port    = 2299") {
 		t.Errorf("порт SSH не подставился в jail.local:\n%s", string(data))
+	}
+	if !strings.Contains(string(data), "ignoreip = 127.0.0.1/8 ::1 203.0.113.7\n") {
+		t.Errorf("ignoreip не подставился в jail.local:\n%s", string(data))
+	}
+
+	// Без адресов администратора строки ignoreip нет, работают умолчания fail2ban.
+	if err := writeEmbeddedTemplate("configs/jail.local.tmpl", dest, jailConfig{SSHPort: "22"}, 0644); err != nil {
+		t.Fatalf("writeEmbeddedTemplate failed: %v", err)
+	}
+	data, _ = os.ReadFile(dest)
+	if strings.Contains(string(data), "ignoreip") {
+		t.Errorf("пустой ignoreip не должен попадать в jail.local:\n%s", string(data))
+	}
+}
+
+func TestSSHKeyFingerprint(t *testing.T) {
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFF4CG3OgUXf/HKG6m/Ft0Y4BVJ4LtBX476ICTCBcrbj test@pc"
+	const want = "SHA256:Gy7VIEJyMErzkOL88DVrXzYH1mqjoS+0HeIamMjon9I" // ssh-keygen -lf
+
+	for _, line := range []string{key, `no-port-forwarding,command="echo 'login as ubuntu'" ` + key} {
+		k, ok := sshKeyFingerprint(line)
+		if !ok || k.Fingerprint != want || k.Type != "ssh-ed25519" || k.Comment != "test@pc" {
+			t.Errorf("sshKeyFingerprint(%q) = %+v, %v; want %s", line, k, ok, want)
+		}
+	}
+	for _, line := range []string{"", "# " + key, "garbage"} {
+		if _, ok := sshKeyFingerprint(line); ok {
+			t.Errorf("sshKeyFingerprint(%q) должен вернуть false", line)
+		}
+	}
+
+	dir := t.TempDir()
+	a, b := filepath.Join(dir, "a"), filepath.Join(dir, "b")
+	os.WriteFile(a, []byte(key+"\n"), 0600)
+	os.WriteFile(b, []byte("# comment\nno-pty "+key+"\n"), 0600)
+	if got := readKeyFingerprints(a, b, filepath.Join(dir, "missing")); len(got) != 1 {
+		t.Errorf("readKeyFingerprints: дубликаты не схлопнулись: %+v", got)
+	}
+}
+
+func TestParseLogindSSHSession(t *testing.T) {
+	tests := []struct {
+		props, host string
+		ok          bool
+	}{
+		{"Service=sshd\nRemoteHost=198.51.100.4\n", "198.51.100.4", true},
+		{"RemoteHost=2001:db8::1\nService=sshd\n", "2001:db8::1", true},
+		{"Service=xrdp-sesman\nRemoteHost=\n", "", false},
+		{"Service=sshd\nRemoteHost=\n", "", false},
+	}
+	for _, tt := range tests {
+		host, ok := parseLogindSSHSession(tt.props)
+		if host != tt.host || ok != tt.ok {
+			t.Errorf("parseLogindSSHSession(%q) = %q, %v; want %q, %v", tt.props, host, ok, tt.host, tt.ok)
+		}
+	}
+	if got := sshConnectionIP("198.51.100.4 51234 10.0.0.5 22"); got != "198.51.100.4" {
+		t.Errorf("sshConnectionIP = %q", got)
+	}
+	if got := jailIgnoreIP(nil); got != "127.0.0.1/8 ::1" {
+		t.Errorf("jailIgnoreIP(nil) = %q", got)
 	}
 }
 
@@ -131,7 +192,7 @@ func TestDryRunDoesNotModifySystem(t *testing.T) {
 	if err := writeEmbeddedFile("configs/kitty.conf", fileDest, 0644); err != nil {
 		t.Fatalf("dry-run writeEmbeddedFile вернул ошибку: %v", err)
 	}
-	if err := writeEmbeddedTemplate("configs/jail.local.tmpl", tmplDest, Config{SSHPort: "2222"}, 0644); err != nil {
+	if err := writeEmbeddedTemplate("configs/jail.local.tmpl", tmplDest, jailConfig{SSHPort: "2222"}, 0644); err != nil {
 		t.Fatalf("dry-run writeEmbeddedTemplate вернул ошибку: %v", err)
 	}
 	if err := appendEmbeddedBlock("configs/zshrc.snippet", zshDest, "# >>> vps-setup zsh >>>"); err != nil {

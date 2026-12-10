@@ -972,10 +972,15 @@ func moduleFail2banUFW(cfg *Config) error {
 		ports = append(ports, cfg.SSHPort)
 	}
 
-	jailCfg := *cfg
-	jailCfg.SSHPort = strings.Join(ports, ",")
+	// Адреса текущих SSH-сессий администратора не банятся: иначе после ssh_hardening
+	// пара попыток войти по-старому (root, пароль) с того же IP отрезала доступ на час.
+	trusted := adminIPs()
+	jailCfg := jailConfig{SSHPort: strings.Join(ports, ","), IgnoreIP: jailIgnoreIP(trusted)}
 	if err := writeEmbeddedTemplate("configs/jail.local.tmpl", "/etc/fail2ban/jail.local", jailCfg, 0644); err != nil {
 		return err
+	}
+	if len(trusted) > 0 {
+		appendLog("fail2ban ignoreip: " + strings.Join(trusted, " ") + "\n")
 	}
 
 	allowTailscale := "0"

@@ -2,6 +2,10 @@
 bantime  = 1h
 findtime = 10m
 maxretry = 5
+{{- if .IgnoreIP}}
+# Адреса, с которых шла установка, и открытые SSH-сессии администратора — не банятся.
+ignoreip = {{.IgnoreIP}}
+{{- end}}
 
 [sshd]
 enabled = true

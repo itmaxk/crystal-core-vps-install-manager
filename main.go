@@ -201,6 +201,8 @@ func runInstall(cfg Config, autoReboot bool) {
 		fmt.Println(dimStyle.Render("Программа установлена в " + selfInstallPath + " — дальше можно запускать просто: sudo vps-setup"))
 	}
 
+	printHardeningWarning(cfg)
+
 	if needsApt(cfg.Modules) {
 		currentModule = ""
 		err := withSpinner("Обновление списков пакетов (apt-get update)", func() error {
@@ -421,6 +423,11 @@ func afterModule(mod string, cfg Config) {
 		}
 	case "ssh_hardening":
 		fmt.Println(warnStyle.Render(fmt.Sprintf("  ⚠ Не закрывайте текущую SSH-сессию! Проверьте в новом окне: ssh -p %s %s@<IP_СЕРВЕРА>", cfg.SSHPort, cfg.TargetUser)))
+		fmt.Println(warnStyle.Render("    Вход под root и по паролю отключён: с других компьютеров — только под этим пользователем и с ключом из его authorized_keys."))
+	case "fail2ban_ufw":
+		if ips := adminIPs(); len(ips) > 0 {
+			fmt.Println(dimStyle.Render("  fail2ban не будет банить адреса ваших SSH-сессий: " + strings.Join(ips, ", ")))
+		}
 	case "ru_layout":
 		fmt.Println(dimStyle.Render("  Раскладка US/RU восстановится сама после переподключения RDP (сторож работает в сессии)."))
 	}
@@ -437,7 +444,9 @@ func printRDPHint(cfg Config) {
 	} else {
 		fmt.Println("  1. Подключитесь RDP-клиентом к <TAILSCALE_IP>:3389 (адрес: tailscale ip -4)")
 	}
-	fmt.Printf("  3. Сессия Xorg, логин %s и пароль этого пользователя\n\n", cfg.TargetUser)
+	fmt.Printf("  3. Сессия Xorg, логин %s и пароль этого пользователя\n", cfg.TargetUser)
+	printFail2banHint(cfg)
+	fmt.Println()
 }
 
 func handleReboot(cfg Config, autoReboot bool) {
